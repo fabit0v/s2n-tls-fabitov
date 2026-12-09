@@ -1,5 +1,5 @@
-# TEMPORARY: capture backtraces of s2n_examples_test hangs on OpenBSD 7.9 (issue #6140).
-# Do not merge.
+# TEMPORARY: minimal repro of a pthread_join lost wakeup, OpenBSD 7.4 vs 7.9
+# (aws/s2n-tls#6140). Uses only the base compiler, no s2n code. Do not merge.
 name: OpenBSD compare
 
 on:
@@ -11,16 +11,16 @@ permissions:
   contents: read
 
 jobs:
-  hang-capture:
+  join-repro:
     runs-on: ubuntu-latest
-    name: OpenBSD ${{ matrix.version }} hang capture
+    name: OpenBSD ${{ matrix.version }} pthread_join repro
     strategy:
       fail-fast: false
       matrix:
-        version: ['7.9']
+        version: ['7.4', '7.9']
     steps:
       - uses: actions/checkout@v7
-      - name: Build, run until hangs, dump backtraces
+      - name: Build and run join_repro
         uses: cross-platform-actions/action@v1.8.0
         with:
           operating_system: openbsd
@@ -29,71 +29,11 @@ jobs:
           cpu_count: 4
           shell: bash
           run: |
-            sudo sh -c 'echo "https://cdn.openbsd.org/pub/OpenBSD" > /etc/installurl'
-            sudo pkg_add ninja cmake gdb
             echo "== system"
             sysctl kern.version hw.ncpuonline
-            egdb --version | head -1
-            echo "== build (Debug, one target)"
-            export S2N_DONT_MLOCK=1
-            cmake . -Bbuild -GNinja -DCMAKE_BUILD_TYPE=Debug
-            cmake --build build --target s2n_examples_test
-            # Run the binary directly (ctest kills hung processes before we can inspect them).
-            # The test loads certs by relative path, so run it from tests/unit like ctest does.
-            cd tests/unit
-            BIN=../../build/bin/s2n_examples_test
-            runs=300
-            max_hangs=3
-            hang_secs=20
-            hangs=0
-            fails=0
-            i=0
-            echo "== repeat (up to $runs runs, stop after $max_hangs hangs)"
-            while [ $i -lt $runs ]; do
-              i=$((i+1))
-              "$BIN" > /tmp/run.log 2>&1 &
-              pid=$!
-              ticks=0
-              while kill -0 "$pid" 2>/dev/null && [ $ticks -lt $((hang_secs*10)) ]; do
-                sleep 0.1
-                ticks=$((ticks+1))
-              done
-              if kill -0 "$pid" 2>/dev/null; then
-                hangs=$((hangs+1))
-                echo "=================================================="
-                echo "== HANG $hangs on run $i (still running after ${hang_secs}s)"
-                echo "-- test output so far"
-                cat /tmp/run.log || true
-                pids=$(pgrep -f 's2n_examples_test$' || true)
-                echo "-- processes (pid ppid stat wchan)"
-                ps -ax -o pid,ppid,stat,wchan,etime,command | grep -E "PID|s2n_examples_test" | grep -v grep || true
-                for p in $pids; do
-                  echo "-- threads of pid $p (pid tid stat wchan)"
-                  ps -H -p "$p" -o pid,tid,stat,wchan,etime || true
-                done
-                for p in $pids; do
-                  echo "-- backtraces for pid $p"
-                  sudo egdb "$BIN" -p "$p" -batch -nx \
-                    -ex "set pagination off" \
-                    -ex "info threads" \
-                    -ex "thread apply all bt full" 2>&1 | grep -vE "^(warning:|Reading symbols)" || true
-                  sleep 1
-                  if kill -0 "$p" 2>/dev/null; then
-                    echo "-- pid $p still alive after debugger detached"
-                  else
-                    echo "-- pid $p EXITED after debugger detached"
-                  fi
-                done
-                if [ -n "$pids" ]; then sudo kill -9 $pids || true; fi
-                wait "$pid" 2>/dev/null || true
-                if [ $hangs -ge $max_hangs ]; then break; fi
-              else
-                if wait "$pid"; then rc=0; else rc=$?; fi
-                if [ $rc -ne 0 ]; then
-                  fails=$((fails+1))
-                  echo "== FAIL run $i (exit $rc)"
-                  cat /tmp/run.log || true
-                fi
-              fi
-            done
-            echo "== result: $hangs hangs and $fails other failures in $i runs on OpenBSD ${{ matrix.version }}"
+            cc --version | head -1
+            cc -O0 -g -Wall -pthread -o join_repro .github/repro/join_repro.c
+            echo "== nofork (threads in one process)"
+            ./join_repro nofork 200000 || true
+            echo "== fork (two forked children per iteration, like s2n_examples_test)"
+            ./join_repro fork 20000 || true
