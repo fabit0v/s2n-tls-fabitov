@@ -1,4 +1,4 @@
-# TEMPORARY: minimal repro of a pthread_join lost wakeup, OpenBSD 7.4 vs 7.9
+# TEMPORARY: pthread_join lost-wakeup repro v2, OpenBSD 7.4 vs 7.9
 # (aws/s2n-tls#6140). Uses only the base compiler, no s2n code. Do not merge.
 name: OpenBSD compare
 
@@ -13,14 +13,14 @@ permissions:
 jobs:
   join-repro:
     runs-on: ubuntu-latest
-    name: OpenBSD ${{ matrix.version }} pthread_join repro
+    name: OpenBSD ${{ matrix.version }} pthread_join repro v2
     strategy:
       fail-fast: false
       matrix:
         version: ['7.4', '7.9']
     steps:
       - uses: actions/checkout@v7
-      - name: Build and run join_repro
+      - name: Build and run join_repro2
         uses: cross-platform-actions/action@v1.8.0
         with:
           operating_system: openbsd
@@ -31,9 +31,16 @@ jobs:
           run: |
             echo "== system"
             sysctl kern.version hw.ncpuonline
-            cc --version | head -1
-            cc -O0 -g -Wall -pthread -o join_repro .github/repro/join_repro.c
-            echo "== nofork (threads in one process)"
-            ./join_repro nofork 200000 || true
-            echo "== fork (two forked children per iteration, like s2n_examples_test)"
-            ./join_repro fork 20000 || true
+            cc -O0 -g -pthread -o join_repro2 .github/repro/join_repro2.c
+            # Each config stops after 3 lost wakeups or stuck children.
+            for args in \
+                "2000 --load 4" \
+                "2000 --dtor" \
+                "500 --io 1617400" \
+                "500 --io 1617400 --load 2" \
+                "500 --io 1617400 --load 2 --dtor"; do
+              echo "== join_repro2 $args"
+              start=$(date +%s)
+              ./join_repro2 $args || true
+              echo "   took $(( $(date +%s) - start ))s"
+            done
