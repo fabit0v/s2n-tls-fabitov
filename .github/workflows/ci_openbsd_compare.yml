@@ -29,7 +29,13 @@ jobs:
           cpu_count: 4
           shell: bash
           run: |
-            sudo sh -c 'echo "https://cdn.openbsd.org/pub/OpenBSD" > /etc/installurl'
+            # The CDN only keeps packages for recent releases; 7.4 needs another mirror.
+            if [ "${{ matrix.version }}" = "7.4" ]; then
+              mirror="https://ftp.eu.openbsd.org/pub/OpenBSD"
+            else
+              mirror="https://cdn.openbsd.org/pub/OpenBSD"
+            fi
+            sudo sh -c "echo $mirror > /etc/installurl"
             sudo pkg_add ninja cmake
             echo "== system"
             sysctl kern.version hw.ncpuonline hw.ncpu
@@ -41,7 +47,14 @@ jobs:
             echo "== repeat"
             cd build
             fails=0
-            for i in $(seq 1 50); do
-              ctest -R s2n_examples_test --timeout 120 || { fails=$((fails+1)); echo "FAILED run $i"; }
+            runs=200
+            for i in $(seq 1 $runs); do
+              if ! ctest -R s2n_examples_test --timeout 120; then
+                fails=$((fails+1))
+                echo "FAILED run $i"
+                # Show any leftover test processes and what they are waiting on.
+                ps -axo pid,ppid,stat,wchan,etime,command | grep -E "PID|s2n_examples_test" | grep -v grep || true
+                pkill -9 -f s2n_examples_test || true
+              fi
             done
-            echo "== result: $fails of 50 runs failed on OpenBSD ${{ matrix.version }}"
+            echo "== result: $fails of $runs runs failed on OpenBSD ${{ matrix.version }}"
