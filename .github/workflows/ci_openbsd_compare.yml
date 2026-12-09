@@ -1,4 +1,4 @@
-# TEMPORARY: compare s2n_examples_test on OpenBSD 7.4 vs 7.9 (issue #6140).
+# TEMPORARY: capture backtraces of s2n_examples_test hangs on OpenBSD 7.9 (issue #6140).
 # Do not merge.
 name: OpenBSD compare
 
@@ -11,16 +11,16 @@ permissions:
   contents: read
 
 jobs:
-  compare:
+  hang-capture:
     runs-on: ubuntu-latest
-    name: OpenBSD ${{ matrix.version }}
+    name: OpenBSD ${{ matrix.version }} hang capture
     strategy:
       fail-fast: false
       matrix:
-        version: ['7.4', '7.9']
+        version: ['7.9']
     steps:
       - uses: actions/checkout@v7
-      - name: Build and repeat s2n_examples_test
+      - name: Build, run until hangs, dump backtraces
         uses: cross-platform-actions/action@v1.8.0
         with:
           operating_system: openbsd
@@ -29,32 +29,61 @@ jobs:
           cpu_count: 4
           shell: bash
           run: |
-            # The CDN only keeps packages for recent releases; 7.4 needs another mirror.
-            if [ "${{ matrix.version }}" = "7.4" ]; then
-              mirror="https://ftp.eu.openbsd.org/pub/OpenBSD"
-            else
-              mirror="https://cdn.openbsd.org/pub/OpenBSD"
-            fi
-            sudo sh -c "echo $mirror > /etc/installurl"
-            sudo pkg_add ninja cmake
+            sudo sh -c 'echo "https://cdn.openbsd.org/pub/OpenBSD" > /etc/installurl'
+            sudo pkg_add ninja cmake gdb
             echo "== system"
-            sysctl kern.version hw.ncpuonline hw.ncpu
-            sysctl net.unix || true
+            sysctl kern.version hw.ncpuonline
+            egdb --version | head -1
             echo "== build (Debug, one target)"
             export S2N_DONT_MLOCK=1
             cmake . -Bbuild -GNinja -DCMAKE_BUILD_TYPE=Debug
             cmake --build build --target s2n_examples_test
-            echo "== repeat"
-            cd build
+            # Run the binary directly (ctest kills hung processes before we can inspect them).
+            # The test loads certs by relative path, so run it from tests/unit like ctest does.
+            cd tests/unit
+            BIN=../../build/bin/s2n_examples_test
+            runs=300
+            max_hangs=3
+            hang_secs=20
+            hangs=0
             fails=0
-            runs=200
-            for i in $(seq 1 $runs); do
-              if ! ctest -R s2n_examples_test --timeout 120; then
-                fails=$((fails+1))
-                echo "FAILED run $i"
-                # Show any leftover test processes and what they are waiting on.
-                ps -axo pid,ppid,stat,wchan,etime,command | grep -E "PID|s2n_examples_test" | grep -v grep || true
-                pkill -9 -f s2n_examples_test || true
+            i=0
+            echo "== repeat (up to $runs runs, stop after $max_hangs hangs)"
+            while [ $i -lt $runs ]; do
+              i=$((i+1))
+              "$BIN" > /tmp/run.log 2>&1 &
+              pid=$!
+              ticks=0
+              while kill -0 "$pid" 2>/dev/null && [ $ticks -lt $((hang_secs*10)) ]; do
+                sleep 0.1
+                ticks=$((ticks+1))
+              done
+              if kill -0 "$pid" 2>/dev/null; then
+                hangs=$((hangs+1))
+                echo "=================================================="
+                echo "== HANG $hangs on run $i (still running after ${hang_secs}s)"
+                echo "-- test output so far"
+                cat /tmp/run.log || true
+                pids=$(pgrep -f 's2n_examples_test$' || true)
+                echo "-- processes and threads (pid tid ppid stat wchan)"
+                ps -axH -o pid,tid,ppid,stat,wchan,etime,command | grep -E "PID|s2n_examples_test" | grep -v grep || true
+                for p in $pids; do
+                  echo "-- backtraces for pid $p"
+                  sudo egdb -p "$p" -batch -nx \
+                    -ex "set pagination off" \
+                    -ex "info threads" \
+                    -ex "thread apply all bt" 2>&1 | grep -vE "^(warning:|Reading symbols)" || true
+                done
+                if [ -n "$pids" ]; then sudo kill -9 $pids || true; fi
+                wait "$pid" 2>/dev/null || true
+                if [ $hangs -ge $max_hangs ]; then break; fi
+              else
+                if wait "$pid"; then rc=0; else rc=$?; fi
+                if [ $rc -ne 0 ]; then
+                  fails=$((fails+1))
+                  echo "== FAIL run $i (exit $rc)"
+                  cat /tmp/run.log || true
+                fi
               fi
             done
-            echo "== result: $fails of $runs runs failed on OpenBSD ${{ matrix.version }}"
+            echo "== result: $hangs hangs and $fails other failures in $i runs on OpenBSD ${{ matrix.version }}"
