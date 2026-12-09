@@ -1,0 +1,47 @@
+# TEMPORARY: compare s2n_examples_test on OpenBSD 7.4 vs 7.9 (issue #6140).
+# Do not merge.
+name: OpenBSD compare
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [openbsd-compare]
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    name: OpenBSD ${{ matrix.version }}
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ['7.4', '7.9']
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build and repeat s2n_examples_test
+        uses: cross-platform-actions/action@v1.8.0
+        with:
+          operating_system: openbsd
+          architecture: x86-64
+          version: ${{ matrix.version }}
+          cpu_count: 4
+          shell: bash
+          run: |
+            sudo sh -c 'echo "https://cdn.openbsd.org/pub/OpenBSD" > /etc/installurl'
+            sudo pkg_add ninja cmake
+            echo "== system"
+            sysctl kern.version hw.ncpuonline hw.ncpu
+            sysctl net.unix || true
+            echo "== build (Debug, one target)"
+            export S2N_DONT_MLOCK=1
+            cmake . -Bbuild -GNinja -DCMAKE_BUILD_TYPE=Debug
+            cmake --build build --target s2n_examples_test
+            echo "== repeat"
+            cd build
+            fails=0
+            for i in $(seq 1 50); do
+              ctest -R s2n_examples_test --timeout 120 || { fails=$((fails+1)); echo "FAILED run $i"; }
+            done
+            echo "== result: $fails of 50 runs failed on OpenBSD ${{ matrix.version }}"
