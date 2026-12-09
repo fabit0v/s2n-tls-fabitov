@@ -65,14 +65,24 @@ jobs:
                 echo "-- test output so far"
                 cat /tmp/run.log || true
                 pids=$(pgrep -f 's2n_examples_test$' || true)
-                echo "-- processes and threads (pid tid ppid stat wchan)"
-                ps -axH -o pid,tid,ppid,stat,wchan,etime,command | grep -E "PID|s2n_examples_test" | grep -v grep || true
+                echo "-- processes (pid ppid stat wchan)"
+                ps -ax -o pid,ppid,stat,wchan,etime,command | grep -E "PID|s2n_examples_test" | grep -v grep || true
+                for p in $pids; do
+                  echo "-- threads of pid $p (pid tid stat wchan)"
+                  ps -H -p "$p" -o pid,tid,stat,wchan,etime || true
+                done
                 for p in $pids; do
                   echo "-- backtraces for pid $p"
-                  sudo egdb -p "$p" -batch -nx \
+                  sudo egdb "$BIN" -p "$p" -batch -nx \
                     -ex "set pagination off" \
                     -ex "info threads" \
-                    -ex "thread apply all bt" 2>&1 | grep -vE "^(warning:|Reading symbols)" || true
+                    -ex "thread apply all bt full" 2>&1 | grep -vE "^(warning:|Reading symbols)" || true
+                  sleep 1
+                  if kill -0 "$p" 2>/dev/null; then
+                    echo "-- pid $p still alive after debugger detached"
+                  else
+                    echo "-- pid $p EXITED after debugger detached"
+                  fi
                 done
                 if [ -n "$pids" ]; then sudo kill -9 $pids || true; fi
                 wait "$pid" 2>/dev/null || true
